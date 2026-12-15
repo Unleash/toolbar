@@ -30,8 +30,9 @@
     "piscina": ">=5.2.0",
     "@hono/node-server": ">=2.0.5",
     "minimatch": "^11.0.1",
-    "glob": "^14.0.2",
-    "tar": "^8.0.0"
+    "glob": "^14.0.6",
+    "tar": "^8.0.0",
+    "css-what": "^8.1.0"
   },
   "dependencies": {
     "@angular/common": "^21.2.27",
