@@ -91,7 +91,7 @@
     "@unleash/nextjs": "^1.6.4",
     "@unleash/proxy-client-react": "^5.0.1",
     "@vitest/coverage-v8": "^4.1.12",
-    "cssnano": "^7.1.2",
+    "cssnano": "^10.1.1",
     "eslint": "^10.8.0",
     "jsdom": "^27.3.0",
     "postcss": "^8.5.12",
