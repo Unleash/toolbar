@@ -33,8 +33,7 @@ export interface UnleashVariant {
  * Flag override types
  */
 export type FlagOverride =
-  | { type: 'flag'; value: boolean }
-  | { type: 'variant'; variantKey: string };
+  { type: 'flag'; value: boolean } | { type: 'variant'; variantKey: string };
 
 /**
  * Metadata for a single flag evaluation
