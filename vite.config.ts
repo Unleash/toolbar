@@ -25,17 +25,16 @@ export default defineConfig({
     {
       name: 'copy-css',
       async writeBundle() {
-        const cssPath = resolve(__dirname, 'src/toolbar.css');
-        const outputPath = resolve(__dirname, 'dist/toolbar.css');
+        const cssPath = resolve(import.meta.dirname, 'src/toolbar.css');
+        const outputPath = resolve(import.meta.dirname, 'dist/toolbar.css');
         const css = readFileSync(cssPath, 'utf-8');
 
-        // Minify CSS with cssnano (default preset)
+        // Minify CSS with cssnano (default preset; normalizeWhitespace is on by default)
         const result = await postcss([
           cssnano({
-            preset: ['default', {
+            options: {
               discardComments: { removeAll: true },
-              normalizeWhitespace: true,
-            }]
+            },
           })
         ]).process(css, { from: cssPath, to: outputPath });
 
@@ -47,10 +46,10 @@ export default defineConfig({
     target: 'esnext',
     lib: {
       entry: {
-        index: resolve(__dirname, 'src/index.ts'),
-        react: resolve(__dirname, 'src/react/index.tsx'),
-        next: resolve(__dirname, 'src/next/index.ts'),
-        'next-server': resolve(__dirname, 'src/next/server.ts')
+        index: resolve(import.meta.dirname, 'src/index.ts'),
+        react: resolve(import.meta.dirname, 'src/react/index.tsx'),
+        next: resolve(import.meta.dirname, 'src/next/index.ts'),
+        'next-server': resolve(import.meta.dirname, 'src/next/server.ts')
       },
       name: 'UnleashSessionToolbar',
       formats: ['es'],
