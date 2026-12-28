@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ToolbarStateManager } from '../state';
 import type { FlagOverride, UnleashContext } from '../types';
 import { flushMicrotasks } from './test-utils';
@@ -53,6 +53,10 @@ describe('ToolbarStateManager', () => {
   });
 
   describe('recordEvaluation', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
     it('should record a flag evaluation', () => {
       stateManager.recordEvaluation('feature1', 'flag', true, true, {});
 
@@ -71,6 +75,100 @@ describe('ToolbarStateManager', () => {
       const metadata = stateManager.getFlagMetadata('feature2');
       expect(metadata?.flagType).toBe('variant');
       expect(metadata?.lastDefaultValue).toEqual(variant);
+    });
+
+    it('should skip repeated reads but persist context and default changes under an override', () => {
+      const evaluate = (region: string, value: boolean) =>
+        stateManager.recordEvaluation('feature', 'flag', value, true, { properties: { region } });
+      stateManager.setFlagOverride('feature', { type: 'flag', value: true });
+      const write = vi.spyOn(Storage.prototype, 'setItem');
+      evaluate('eu', false);
+      evaluate('eu', false);
+      expect(write).toHaveBeenCalledTimes(1);
+
+      evaluate('us', false);
+      expect(write).toHaveBeenCalledTimes(2);
+      evaluate('us', true);
+      expect(write).toHaveBeenCalledTimes(3);
+
+      const restored = new ToolbarStateManager('local', 'test-toolbar-state');
+      expect(restored.getFlagMetadata('feature')).toEqual({
+        flagType: 'flag',
+        lastDefaultValue: true,
+        lastEffectiveValue: true,
+        lastContext: { properties: { region: 'us' } },
+        override: { type: 'flag', value: true },
+      });
+    });
+
+    it('should skip equivalent variants but persist a changed payload', () => {
+      const evaluate = (value: string) => {
+        const variant = { name: 'blue', enabled: true, payload: { type: 'string', value } };
+        stateManager.recordEvaluation('color', 'variant', variant, variant, {});
+      };
+      const write = vi.spyOn(Storage.prototype, 'setItem');
+      evaluate('light');
+      evaluate('light');
+      evaluate('dark');
+      expect(write).toHaveBeenCalledTimes(2);
+      const restored = new ToolbarStateManager('local', 'test-toolbar-state');
+      expect(restored.getFlagMetadata('color')?.lastEffectiveValue).toEqual({
+        name: 'blue',
+        enabled: true,
+        payload: { type: 'string', value: 'dark' },
+      });
+    });
+
+    it('should persist in-place changes to context properties', () => {
+      const context = { properties: { region: 'eu' } };
+      stateManager.recordEvaluation('feature', 'flag', true, true, context);
+      context.properties.region = 'us';
+      stateManager.recordEvaluation('feature', 'flag', true, true, context);
+
+      const restored = new ToolbarStateManager('local', 'test-toolbar-state');
+      expect(restored.getFlagMetadata('feature')?.lastContext).toEqual({
+        properties: { region: 'us' },
+      });
+    });
+
+    it.each(['initial read', 'SDK update'])(
+      'should persist in-place payload changes after an %s',
+      (source) => {
+        const variant = {
+          name: 'blue',
+          enabled: true,
+          payload: { type: 'string', value: 'light' },
+        };
+        stateManager.recordEvaluation('color', 'variant', variant, variant, {});
+        if (source === 'SDK update') {
+          stateManager.reEvaluateAllFlags(() => ({
+            defaultValue: variant,
+            effectiveValue: variant,
+          }));
+        }
+
+        variant.payload.value = 'dark';
+        stateManager.recordEvaluation('color', 'variant', variant, variant, {});
+
+        const restored = new ToolbarStateManager('local', 'test-toolbar-state');
+        expect(restored.getFlagMetadata('color')).toMatchObject({
+          lastDefaultValue: variant,
+          lastEffectiveValue: variant,
+        });
+      },
+    );
+
+    it('should retry a failed write on the next identical read', () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+        throw new Error('Storage unavailable');
+      });
+      stateManager.recordEvaluation('feature', 'flag', false, false, {});
+      expect(localStorage.getItem('test-toolbar-state')).toBeNull();
+
+      stateManager.recordEvaluation('feature', 'flag', false, false, {});
+      const restored = new ToolbarStateManager('local', 'test-toolbar-state');
+      expect(restored.getFlagMetadata('feature')?.lastEffectiveValue).toBe(false);
     });
 
     it('should emit sdk_updated event for new flags', async () => {
@@ -612,6 +710,10 @@ describe('ToolbarStateManager', () => {
       stateManager.clearPersistence();
 
       expect(localStorage.getItem('test-toolbar-state')).toBeNull();
+
+      stateManager.recordEvaluation('flag', 'flag', true, true, {});
+      const restored = new ToolbarStateManager('local', 'test-toolbar-state');
+      expect(restored.getFlagMetadata('flag')?.lastEffectiveValue).toBe(true);
     });
   });
 
@@ -765,6 +867,35 @@ describe('ToolbarStateManager', () => {
 
       // Cookie should be set
       expect(document.cookie).toContain('unleash-toolbar-state');
+    });
+
+    it('should sync a restored flag on the first read even when the value is unchanged', () => {
+      stateManager.recordEvaluation('flag', 'flag', true, true, {});
+      const restored = new ToolbarStateManager('local', 'test-toolbar-state');
+      restored.enableCookieSync();
+      restored.recordEvaluation('flag', 'flag', true, true, {});
+
+      expect(decodeURIComponent(document.cookie)).toContain(JSON.stringify(restored.getState()));
+    });
+
+    it('should renew the SSR cookie for a long-lived session without writing on every read', () => {
+      vi.useFakeTimers();
+      try {
+        stateManager.enableCookieSync();
+        stateManager.recordEvaluation('flag', 'flag', true, true, {});
+        // biome-ignore lint/suspicious/noDocumentCookie: Simulate an expired cookie
+        document.cookie = 'unleash-toolbar-state=; path=/; max-age=0';
+        stateManager.recordEvaluation('flag', 'flag', true, true, {});
+        expect(document.cookie).not.toContain('unleash-toolbar-state');
+
+        vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+        stateManager.recordEvaluation('flag', 'flag', true, true, {});
+        expect(decodeURIComponent(document.cookie)).toContain(
+          JSON.stringify(stateManager.getState()),
+        );
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('should clear cookie when clearing storage with sync enabled', () => {
