@@ -136,11 +136,19 @@ class EventEmitter {
   }
 }
 
+const SECONDS_PER_DAY = 24 * 60 * 60;
+
 /**
  * Storage abstraction for different persistence modes
  */
 class StorageAdapter {
   private enableCookieSync: boolean = false;
+  private needsSave = false;
+  private nextCookieRefresh = 0;
+
+  get requiresSave(): boolean {
+    return this.needsSave || (this.enableCookieSync && Date.now() >= this.nextCookieRefresh);
+  }
 
   constructor(
     private mode: StorageMode,
@@ -172,14 +180,14 @@ class StorageAdapter {
    * Syncs state to cookies for server-side access (Next.js SSR)
    * Only runs when explicitly enabled via setCookieSyncEnabled()
    */
-  private syncToCookies(state: ToolbarState): void {
+  private syncToCookies(value: string): void {
     if (!this.enableCookieSync) return;
     if (typeof document === 'undefined') return;
 
     try {
-      const value = JSON.stringify(state);
-      // Set cookie with 7 day expiration, accessible from same origin
-      setCookie('unleash-toolbar-state', value, 7 * 24 * 60 * 60);
+      // Keep the seven-day cookie alive in long-running tabs even when no flags change.
+      setCookie('unleash-toolbar-state', value, 7 * SECONDS_PER_DAY);
+      this.nextCookieRefresh = Date.now() + SECONDS_PER_DAY * 1000;
     } catch (error) {
       console.error('[Unleash Toolbar] Failed to sync state to cookies:', error);
     }
@@ -203,9 +211,12 @@ class StorageAdapter {
     if (!storage) return;
 
     try {
-      storage.setItem(this.key, JSON.stringify(state));
-      this.syncToCookies(state);
+      const value = JSON.stringify(state);
+      storage.setItem(this.key, value);
+      this.syncToCookies(value);
+      this.needsSave = false;
     } catch (error) {
+      this.needsSave = true;
       console.error('[Unleash Toolbar] Failed to save state to storage:', error);
     }
   }
@@ -216,6 +227,7 @@ class StorageAdapter {
 
     try {
       storage.removeItem(this.key);
+      this.needsSave = true;
       // Also clear the cookie if sync was enabled
       if (this.enableCookieSync) {
         deleteCookie('unleash-toolbar-state');
@@ -224,6 +236,31 @@ class StorageAdapter {
       console.error('[Unleash Toolbar] Failed to clear storage:', error);
     }
   }
+}
+
+// The SDK wrapper creates fresh context and variant objects on the render path.
+// Compare their nested fields without serializing the entire toolbar on each read.
+// Comparison and snapshots assume plain, acyclic objects matching the SDK types.
+// If those types gain nested fields, update the snapshots to copy them too.
+function sameEvaluationValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+
+  const keys = Object.keys(a);
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every(
+      (key) =>
+        Object.prototype.propertyIsEnumerable.call(b, key) &&
+        sameEvaluationValue(Reflect.get(a, key), Reflect.get(b, key)),
+    )
+  );
+}
+
+// SDK callers may reuse and mutate payloads between evaluations.
+function snapshotValue(value: FlagValue): FlagValue {
+  if (value === null || typeof value !== 'object') return value;
+  return value.payload ? { ...value, payload: { ...value.payload } } : { ...value };
 }
 
 /**
@@ -312,8 +349,8 @@ export class ToolbarStateManager {
         // Update flag metadata with new default value
         this.state.flags[flagName] = {
           ...existing,
-          lastDefaultValue: defaultValue,
-          lastEffectiveValue: effectiveValue,
+          lastDefaultValue: snapshotValue(defaultValue),
+          lastEffectiveValue: snapshotValue(effectiveValue),
         };
       } catch (error) {
         // If evaluation fails, keep existing data
@@ -361,20 +398,30 @@ export class ToolbarStateManager {
     context: UnleashContext,
   ): void {
     const existing = this.state.flags[name];
-    const isNewFlag = !existing;
+    if (
+      !this.storage.requiresSave &&
+      existing?.flagType === flagType &&
+      sameEvaluationValue(existing.lastDefaultValue, defaultValue) &&
+      sameEvaluationValue(existing.lastEffectiveValue, effectiveValue) &&
+      sameEvaluationValue(existing.lastContext, context)
+    ) {
+      return;
+    }
 
     this.state.flags[name] = {
       flagType,
-      lastDefaultValue: defaultValue,
-      lastEffectiveValue: effectiveValue,
-      lastContext: context,
+      lastDefaultValue: snapshotValue(defaultValue),
+      lastEffectiveValue: snapshotValue(effectiveValue),
+      lastContext: context.properties
+        ? { ...context, properties: { ...context.properties } }
+        : { ...context },
       override: existing?.override || null,
     };
 
     this.persist();
 
     // Only a new flag changes what the toolbar has to show
-    if (isNewFlag) {
+    if (!existing) {
       this.eventEmitter.emitDeferred({
         type: 'sdk_updated',
         timestamp: Date.now(),
